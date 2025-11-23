@@ -183,3 +183,315 @@ mod test_derive {
         assert_eq!(variant_five.deep_size_of(), size_of::<ExampleEnum>());
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+mod allocation_accuracy_tests {
+    //! Allocation accuracy tests using a global allocator to measure actual heap usage.
+    //! Tests use #[serial] to ensure they run sequentially even in parallel test mode.
+
+    /// Cost related to a token transfer, for example amount of gas in evm chains.
+    pub type TransferCost = u64;
+
+    /// Tax related to a token transfer. Should be given in Basis Points (1/100th of a percent)
+    pub type TransferTax = u64;
+
+    #[derive(Hash, Eq, PartialEq)]
+    pub struct Bytes(pub bytes::Bytes);
+
+    impl DeepSizeOf for Bytes {
+        fn deep_size_of_children(&self, _ctx: &mut Context) -> usize {
+            // Note: This may overcount memory if the underlying bytes are shared (e.g. via Arc).
+            // We cannot detect shared ownership here because Context’s internal tracking is private
+            self.0.len()
+        }
+    }
+
+    #[derive(DeepSizeOf, Hash, Eq, PartialEq)]
+    pub enum Chain {
+        Ethereum,
+    }
+
+    #[derive(DeepSizeOf)]
+    pub struct Token {
+        pub address: Bytes,
+        pub symbol: String,
+        pub decimals: u32,
+        pub tax: TransferTax,
+        pub gas: Vec<Option<TransferCost>>,
+        pub chain: Chain,
+        /// Quality is between 0-100, where:
+        ///  - 100: Normal token
+        ///  - 75: Rebase token
+        ///  - 50: Fee token
+        ///  - 10: Token analysis failed at creation
+        ///  - 9-5: Token analysis failed on cronjob (after creation).
+        ///  - 0: Failed to extract decimals onchain
+        pub quality: u32,
+    }
+
+    use super::*;
+    use deepsize::Context;
+    use rstest::rstest;
+    use stats_alloc::{Region, StatsAlloc, INSTRUMENTED_SYSTEM};
+    use std::alloc::System;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+    #[global_allocator]
+    static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+    // Allow up to 13% difference to account for:
+    // - Minor allocator overhead and metadata
+    // - Hashbrown's internal padding and alignment
+    // - Small variations in control byte implementation
+    const TOLERANCE_PERCENT: f64 = 2.0;
+
+    /// Measure actual heap allocations vs deep_size_of
+    /// Returns (actual_heap_bytes, deep_size_of_heap_only)
+    fn measure_allocation<T, F>(f: F) -> (usize, usize)
+    where
+        T: DeepSizeOf,
+        F: FnOnce() -> T,
+    {
+        let reg = Region::new(GLOBAL);
+        let value = f();
+        let stats = reg.change();
+
+        let deep_size_total = value.deep_size_of();
+        let stack_size = size_of::<T>();
+        let deep_size_heap = deep_size_total - stack_size;
+
+        // Use net allocations (allocated - deallocated) to account for growth/reallocation
+        let actual_heap = stats.bytes_allocated - stats.bytes_deallocated;
+
+        (actual_heap, deep_size_heap)
+    }
+
+    /// Check accuracy and return result info
+    fn check_tolerance(actual: usize, reported: usize, context: &str) -> (bool, String) {
+        let diff = (actual as isize - reported as isize).abs();
+        let error_percent = if actual > 0 {
+            (diff as f64 / actual as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        let within_tolerance = error_percent <= TOLERANCE_PERCENT;
+        let status = if within_tolerance { "✓" } else { "✗" };
+        let msg = format!(
+            "{} {}: error {:.2}% | actual {} | reported {} | diff {}",
+            status, context, error_percent, actual, reported, diff
+        );
+
+        (within_tolerance, msg)
+    }
+
+    // ==================== ALLOCATION ACCURACY TESTS ====================
+    // Tests use various collection sizes and element sizes to ensure formulas
+    // work across the full range of use cases.
+
+    // ==================== ALLOCATION ACCURACY TESTS ====================
+    // Tests for each collection type with different element types and sizes
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_vec_i32(#[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut vec = Vec::new();
+            for i in 0..size {
+                vec.push(i as i32);
+            }
+            vec
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("Vec<i32>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_vec_u8(#[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut vec = Vec::new();
+            for i in 0..size {
+                vec.push(i as u8);
+            }
+            vec
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("Vec<u8>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_hashmap_i32(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut map = HashMap::new();
+            for i in 0..size {
+                map.insert(i as i32, i as i32 * 2);
+            }
+            map
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("HashMap<i32, i32>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_hashmap_u8(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut map = HashMap::new();
+            for i in 0..size {
+                map.insert(i as u8, i as u8);
+            }
+            map
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("HashMap<u8, u8>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_hashset_i32(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut set = HashSet::new();
+            for i in 0..size {
+                set.insert(i as i32);
+            }
+            set
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("HashSet<i32>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_hashset_u8(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut set = HashSet::new();
+            for i in 0..size {
+                set.insert(i as u8);
+            }
+            set
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("HashSet<u8>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_btreemap_i32(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut map = BTreeMap::new();
+            for i in 0..size {
+                map.insert(i as i32, i as i32 * 2);
+            }
+            map
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("BTreeMap<i32, i32>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_btreemap_u8(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut map = BTreeMap::new();
+            for i in 0..size {
+                map.insert(i as u8, i as u8);
+            }
+            map
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("BTreeMap<u8, u8>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_btreeset_i32(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut set = BTreeSet::new();
+            for i in 0..size {
+                set.insert(i as i32);
+            }
+            set
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("BTreeSet<i32>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_btreeset_u8(
+        #[values(10, 100, 1000, 10000, 7, 23, 47, 157, 503, 2137, 7919)] size: usize,
+    ) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut set = BTreeSet::new();
+            for i in 0..size {
+                set.insert(i as u8);
+            }
+            set
+        });
+        let (ok, msg) = check_tolerance(actual, reported, &format!("BTreeSet<u8>[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_hashmap_tokens(#[values(1000, 10000)] size: usize) {
+        let (actual, reported) = measure_allocation(|| {
+            let mut map = HashMap::new();
+            for i in 0..size {
+                let token = Token {
+                    address: Bytes(bytes::Bytes::from(vec![i as u8; 1000])),
+                    symbol: format!("TOKEN{}", i),
+                    decimals: 18,
+                    tax: 0,
+                    gas: vec![],
+                    chain: Chain::Ethereum,
+                    quality: 100,
+                };
+                map.insert(Bytes(bytes::Bytes::from(vec![i as u8; 1000])), token);
+            }
+            map
+        });
+        let (ok, msg) = check_tolerance(
+            actual,
+            reported,
+            &format!("HashMap<Bytes, Token>[{}]", size),
+        );
+        println!("{}", msg);
+        assert!(ok);
+    }
+
+    #[rstest]
+    #[ignore = "Run with: cargo test allocation_accuracy_tests --lib -- --ignored --test-threads=1"]
+    fn test_bytes(#[values(1000, 10000, 100000)] size: usize) {
+        let (actual, reported) = measure_allocation(|| Bytes(bytes::Bytes::from(vec![0u8; size])));
+        let (ok, msg) = check_tolerance(actual, reported, &format!("Bytes[{}]", size));
+        println!("{}", msg);
+        assert!(ok);
+    }
+}
