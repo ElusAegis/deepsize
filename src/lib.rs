@@ -34,9 +34,9 @@
 
 extern crate alloc;
 extern crate core;
-
 #[cfg(feature = "derive")]
 extern crate self as deepsize;
+
 #[cfg(feature = "derive")]
 pub use deepsize_derive::*;
 
@@ -305,24 +305,44 @@ where
     V: DeepSizeOf,
     S: std::hash::BuildHasher,
 {
-    // How much more overhead is there to a hashmap? The docs say it is
-    // essentially just a Vec<Option<(u64, K, V)>>;
-    // For the old implementation of HashMap:
-    // fn deep_size_of_children(&self, context: &mut Context) -> usize {
-    //     self.iter().fold(0, |sum, (key, val)| {
-    //         sum + key.deep_size_of_children(context) + val.deep_size_of_children(context)
-    //     }) + self.capacity() * size_of::<Option<(u64, K, V)>>()
-    // }
-    // For the hashbrown implementation of HashMap:
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
-        self.iter().fold(0, |sum, (key, val)| {
+        // Sum up heap allocations of all keys and values
+        let children_size = self.iter().fold(0, |sum, (key, val)| {
             sum + key.deep_size_of_children(context) + val.deep_size_of_children(context)
-        }) + self.capacity() * size_of::<(K, V)>()
-        // Buckets would be the more correct value, but there isn't
-        // an API for accessing that with hashbrown.
-        // I believe that hashbrown's HashTable is represented as
-        // an array of (K, V), with control bytes at the start/end
-        // that mark used/uninitialized buckets (?)
+        });
+
+        let capacity = self.capacity();
+        if capacity == 0 {
+            return children_size;
+        }
+
+        // Hashbrown (Swiss Tables) uses a single allocation containing:
+        // [control_bytes] [padding] [(K,V) pairs]
+        //
+        // The allocation Layout has:
+        // - size = control_bytes_size + padding + kv_size
+        // - align = max(align_of::<(K,V)>, align_of::<u8>)
+
+        const GROUP_WIDTH: usize = 16;
+
+        // Control bytes size
+        let ctrl_size = capacity + GROUP_WIDTH;
+
+        // Padding needed after control bytes to align (K,V) array
+        let kv_align = core::mem::align_of::<(K, V)>();
+        let ctrl_offset_aligned = (ctrl_size + kv_align - 1) & !(kv_align - 1);
+
+        // (K,V) storage
+        let kv_size = capacity * size_of::<(K, V)>();
+
+        // Total allocation size (control + padding + data)
+        let total_size = ctrl_offset_aligned + kv_size;
+
+        // The allocation itself is aligned to max(align_of::<(K,V)>, pointer alignment)
+        let alloc_align = kv_align.max(core::mem::align_of::<usize>());
+        let final_size = (total_size + alloc_align - 1) & !(alloc_align - 1);
+
+        children_size + final_size
     }
 }
 
@@ -333,12 +353,37 @@ where
     S: std::hash::BuildHasher,
 {
     fn deep_size_of_children(&self, context: &mut Context) -> usize {
-        // self.iter()
-        //     .fold(0, |sum, item| sum + item.deep_size_of_children(context))
-        //     + self.capacity() * size_of::<Option<(u64, K, ())>>()
-        self.iter()
-            .fold(0, |sum, key| sum + key.deep_size_of_children(context))
-            + self.capacity() * size_of::<K>()
+        // Sum up heap allocations of all keys
+        let children_size = self
+            .iter()
+            .fold(0, |sum, key| sum + key.deep_size_of_children(context));
+
+        let capacity = self.capacity();
+        if capacity == 0 {
+            return children_size;
+        }
+
+        // HashSet is backed by HashMap<K, ()>, so use same allocation formula
+        const GROUP_WIDTH: usize = 16;
+
+        // Control bytes size
+        let ctrl_size = capacity + GROUP_WIDTH;
+
+        // Padding needed after control bytes to align K array
+        let k_align = core::mem::align_of::<K>();
+        let ctrl_offset_aligned = (ctrl_size + k_align - 1) & !(k_align - 1);
+
+        // K storage (value is (), so no storage needed)
+        let k_size = capacity * size_of::<K>();
+
+        // Total allocation size
+        let total_size = ctrl_offset_aligned + k_size;
+
+        // Align the allocation
+        let alloc_align = k_align.max(core::mem::align_of::<usize>());
+        let final_size = (total_size + alloc_align - 1) & !(alloc_align - 1);
+
+        children_size + final_size
     }
 }
 
